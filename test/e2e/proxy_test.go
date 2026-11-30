@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"os"
@@ -26,6 +27,19 @@ import (
 	routeclient "github.com/openshift/client-go/route/clientset/versioned"
 	userclient "github.com/openshift/client-go/user/clientset/versioned"
 )
+
+// tlsProfileCheck describes a client handshake and the expected negotiated TLS parameters.
+// Zero expectation fields are not asserted.
+type tlsProfileCheck struct {
+	clientMinVersion   uint16
+	clientMaxVersion   uint16
+	clientCipherSuites []uint16
+	clientCurves       []tls.CurveID
+	wantVersion        uint16
+	wantCipher         uint16
+	wantCurve          tls.CurveID
+	wantErr            bool
+}
 
 func TestOAuthProxyE2E(t *testing.T) {
 	ctx := context.Background()
@@ -86,6 +100,9 @@ func TestOAuthProxyE2E(t *testing.T) {
 		accessSubPath string
 		pageResult    string
 		bypass        bool
+
+		// Optional TLS profile check performed directly against the passthrough route.
+		tlsCheck *tlsProfileCheck
 	}{
 		{
 			name: "basic",
@@ -205,6 +222,75 @@ func TestOAuthProxyE2E(t *testing.T) {
 				"--tls-min-version=VersionTLS12",
 			},
 			pageResult: "NOW:",
+		},
+		{
+			name: "tls-group-x25519",
+			proxyArgs: []string{
+				"--upstream=http://localhost:8080",
+				"--tls-groups=X25519",
+			},
+			pageResult: "NOW:",
+			tlsCheck: &tlsProfileCheck{
+				clientCurves: []tls.CurveID{tls.X25519},
+				wantVersion:  tls.VersionTLS13,
+				wantCurve:    tls.X25519,
+			},
+		},
+		{
+			name: "tls-group-secp256r1",
+			proxyArgs: []string{
+				"--upstream=http://localhost:8080",
+				"--tls-groups=secp256r1",
+			},
+			pageResult: "NOW:",
+			tlsCheck: &tlsProfileCheck{
+				clientCurves: []tls.CurveID{tls.CurveP256},
+				wantVersion:  tls.VersionTLS13,
+				wantCurve:    tls.CurveP256,
+			},
+		},
+		{
+			name: "tls-group-mismatch",
+			proxyArgs: []string{
+				"--upstream=http://localhost:8080",
+				"--tls-groups=secp256r1",
+			},
+			pageResult: "NOW:",
+			tlsCheck: &tlsProfileCheck{
+				clientCurves: []tls.CurveID{tls.X25519},
+				wantErr:      true,
+			},
+		},
+		{
+			name: "tls-full-profile",
+			proxyArgs: []string{
+				"--upstream=http://localhost:8080",
+				"--tls-min-version=VersionTLS12",
+				"--tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+				"--tls-groups=secp256r1",
+			},
+			pageResult: "NOW:",
+			tlsCheck: &tlsProfileCheck{
+				clientMinVersion:   tls.VersionTLS12,
+				clientMaxVersion:   tls.VersionTLS12,
+				clientCipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+				clientCurves:       []tls.CurveID{tls.CurveP256},
+				wantVersion:        tls.VersionTLS12,
+				wantCipher:         tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				wantCurve:          tls.CurveP256,
+			},
+		},
+		{
+			name: "tls-min-version-enforced",
+			proxyArgs: []string{
+				"--upstream=http://localhost:8080",
+				"--tls-min-version=VersionTLS13",
+			},
+			pageResult: "NOW:",
+			tlsCheck: &tlsProfileCheck{
+				clientMaxVersion: tls.VersionTLS12,
+				wantErr:          true,
+			},
 		},
 	}
 
@@ -342,6 +428,10 @@ func TestOAuthProxyE2E(t *testing.T) {
 
 			if tc.name == "tls12-3des-disabled" {
 				check3DESDisabled(t, "https://"+proxyRouteHost, caPem)
+			}
+
+			if tc.tlsCheck != nil {
+				checkTLSProfile(t, "https://"+proxyRouteHost, caPem, *tc.tlsCheck)
 			}
 
 			t.Logf("Testing OAuth proxy login with user %s to path %s",
@@ -557,4 +647,50 @@ func check3DESDisabled(t *testing.T, proxyURL string, proxyCA []byte) {
 		t.Fatalf("expected TLS handshake error with weak ciphers, got: %v", err)
 	}
 	t.Log("3DES check passed - connection properly rejected")
+}
+
+// checkTLSProfile dials the (passthrough) route directly, so the TLS handshake terminates at
+// oauth-proxy rather than the router, then asserts the negotiated TLS version, cipher suite and
+// key-exchange group. With wantErr it expects the handshake to fail.
+func checkTLSProfile(t *testing.T, proxyURL string, proxyCA []byte, check tlsProfileCheck) {
+	t.Helper()
+
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(proxyCA) {
+		t.Fatalf("error loading CA for client config")
+	}
+
+	host := strings.TrimPrefix(proxyURL, "https://")
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, "443"), &tls.Config{
+		RootCAs:          pool,
+		ServerName:       host,
+		MinVersion:       check.clientMinVersion,
+		MaxVersion:       check.clientMaxVersion,
+		CipherSuites:     check.clientCipherSuites,
+		CurvePreferences: check.clientCurves,
+	})
+	if check.wantErr {
+		if err == nil {
+			conn.Close()
+			t.Fatalf("expected the TLS handshake to fail for this profile")
+		}
+		t.Logf("TLS handshake correctly rejected: %v", err)
+		return
+	}
+	require.NoError(t, err)
+	defer conn.Close()
+
+	state := conn.ConnectionState()
+	if check.wantVersion != 0 && state.Version != check.wantVersion {
+		t.Fatalf("expected TLS version %v, got %v", check.wantVersion, state.Version)
+	}
+	if check.wantCipher != 0 && state.CipherSuite != check.wantCipher {
+		t.Fatalf("expected cipher suite %v, got %v", check.wantCipher, state.CipherSuite)
+	}
+	if check.wantCurve != 0 && state.CurveID != check.wantCurve {
+		t.Fatalf("expected negotiated group %v, got %v", check.wantCurve, state.CurveID)
+	}
+	t.Logf("negotiated TLS version %v, cipher %v, group %v as configured",
+		state.Version, state.CipherSuite, state.CurveID)
 }
