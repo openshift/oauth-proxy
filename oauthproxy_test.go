@@ -172,6 +172,81 @@ func TestEncodedSlashes(t *testing.T) {
 	assert.Equal(t, encodedPath, seen)
 }
 
+// TestWhitelistPathTraversalRequiresAuth is a regression test for
+// CVE-2026-140330: a request to a whitelisted prefix that carries
+// percent-encoded dot-segment / separator traversal (e.g. "%2e%2e", "%2f")
+// toward a protected path must NOT be treated as whitelisted. The skip-auth
+// decision runs against the decoded req.URL.Path, but the raw encoded path is
+// forwarded upstream, so such ambiguous requests must fail closed (require
+// authentication).
+func TestWhitelistPathTraversalRequiresAuth(t *testing.T) {
+	// Only "/whitelisted/..." is exempt from authentication; the empty auth
+	// regex means every other path is protected.
+	proxy := &OAuthProxy{
+		compiledSkipRegex: []*regexp.Regexp{regexp.MustCompile(`^/whitelisted/`)},
+	}
+
+	for _, tc := range []struct {
+		name          string
+		rawTarget     string
+		method        string
+		wantWhitelist bool
+	}{
+		{
+			name:          "plain whitelisted path is still exempt",
+			rawTarget:     "/whitelisted/resource",
+			wantWhitelist: true,
+		},
+		{
+			name:          "whitelisted path with trailing slash is still exempt",
+			rawTarget:     "/whitelisted/",
+			wantWhitelist: true,
+		},
+		{
+			name:          "encoded dot-segment traversal toward protected path requires auth",
+			rawTarget:     "/whitelisted/%2e%2e/protected",
+			wantWhitelist: false,
+		},
+		{
+			name:          "upper-case encoded dot-segment traversal requires auth",
+			rawTarget:     "/whitelisted/%2E%2E/protected",
+			wantWhitelist: false,
+		},
+		{
+			name:          "encoded slash toward protected path requires auth",
+			rawTarget:     "/whitelisted/%2f..%2fprotected",
+			wantWhitelist: false,
+		},
+		{
+			name:          "literal dot-segment traversal requires auth",
+			rawTarget:     "/whitelisted/../protected",
+			wantWhitelist: false,
+		},
+		{
+			name:          "non-whitelisted protected path requires auth",
+			rawTarget:     "/protected",
+			wantWhitelist: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.ParseRequestURI(tc.rawTarget)
+			require.NoError(t, err)
+
+			method := tc.method
+			if method == "" {
+				method = "GET"
+			}
+			req := &http.Request{
+				Method:     method,
+				URL:        u,
+				RequestURI: tc.rawTarget,
+			}
+
+			assert.Equal(t, tc.wantWhitelist, proxy.IsWhitelistedRequest(req))
+		})
+	}
+}
+
 func TestNewReverseProxyWithTimeOut(t *testing.T) {
 	opts := NewOptions()
 	opts.Timeout = 1 * time.Millisecond
