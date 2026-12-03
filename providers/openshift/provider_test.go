@@ -5,10 +5,13 @@ import (
 	"io/ioutil"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/openshift/oauth-proxy/providers"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -218,4 +221,57 @@ func TestNewOpenShiftClient(t *testing.T) {
 	if client == newClient {
 		t.Errorf("repeated call of newOpenShiftClient() after one of the CA changed returned the same client pointer")
 	}
+}
+
+func TestClientSecret(t *testing.T) {
+	newProvider := func(startupSecret, tokenPath string) *OpenShiftProvider {
+		p := New()
+		p.ProviderData = &providers.ProviderData{ClientSecret: startupSecret}
+		p.saTokenClientSecretPath = tokenPath
+		return p
+	}
+
+	t.Run("When no service account token path is set it should return the statically configured client secret", func(t *testing.T) {
+		p := newProvider("static-secret", "")
+		require.Equal(t, "static-secret", p.clientSecret())
+	})
+
+	t.Run("When the service account token file is rotated it should return the updated token without a restart", func(t *testing.T) {
+		tokenPath := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokenPath, []byte("token-v1\n"), 0600))
+		p := newProvider("token-v1", tokenPath)
+
+		require.Equal(t, "token-v1", p.clientSecret())
+
+		require.NoError(t, os.WriteFile(tokenPath, []byte("token-v2\n"), 0600))
+		require.Equal(t, "token-v2", p.clientSecret(), "expected the rotated token to be re-read from disk")
+	})
+
+	t.Run("When the service account token file cannot be read it should fall back to the startup secret and never return empty", func(t *testing.T) {
+		p := newProvider("startup-secret", filepath.Join(t.TempDir(), "does-not-exist"))
+		require.Equal(t, "startup-secret", p.clientSecret())
+	})
+
+	t.Run("When the service account token file is empty it should fall back to the startup secret", func(t *testing.T) {
+		tokenPath := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokenPath, []byte(""), 0600))
+		p := newProvider("startup-secret", tokenPath)
+		require.Equal(t, "startup-secret", p.clientSecret())
+	})
+
+	t.Run("When the service account token file contains only whitespace it should fall back to the startup secret and never return empty", func(t *testing.T) {
+		tokenPath := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokenPath, []byte("   \n\t "), 0600))
+		p := newProvider("startup-secret", tokenPath)
+		require.Equal(t, "startup-secret", p.clientSecret())
+	})
+
+	t.Run("When re-reads are disabled for an explicit secret it should return the static secret even if a token file exists", func(t *testing.T) {
+		tokenPath := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokenPath, []byte("rotated-token"), 0600))
+		p := newProvider("explicit-secret", tokenPath)
+
+		p.DisableServiceAccountTokenReReads()
+		require.Equal(t, "explicit-secret", p.clientSecret(), "an operator-supplied secret must never be overridden by the token file")
+	})
 }

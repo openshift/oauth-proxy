@@ -49,6 +49,16 @@ type OpenShiftProvider struct {
 	ReviewURL *url.URL
 	ReviewCAs []string
 
+	// saTokenClientSecretPath is the path to the projected service account
+	// token that was used to default the OAuth client secret. When it is
+	// non-empty, the token is re-read from disk on every Redeem so that
+	// client authentication keeps working after the kubelet rotates the
+	// bound token, without requiring a pod restart. It is empty whenever the
+	// client secret was supplied explicitly (via --client-secret or
+	// --client-secret-file), so an operator-provided secret is never
+	// overridden.
+	saTokenClientSecretPath string
+
 	AuthenticationOptions DelegatingAuthenticationOptions
 	AuthorizationOptions  DelegatingAuthorizationOptions
 	KubeClientOptions     KubeClientOptions
@@ -75,6 +85,16 @@ func (p *OpenShiftProvider) GetReviewCAs() []string {
 
 func (p *OpenShiftProvider) SetReviewCAs(cas []string) {
 	p.ReviewCAs = cas
+}
+
+// DisableServiceAccountTokenReReads stops the provider from re-reading the
+// projected service account token on each Redeem. It must be called when the
+// operator supplied an explicit client secret (via --client-secret or
+// --client-secret-file), so that the operator-provided value is used verbatim
+// and never overridden by the service account token. It is always safe to call
+// and is a no-op when the token was not used to default the secret.
+func (p *OpenShiftProvider) DisableServiceAccountTokenReReads() {
+	p.saTokenClientSecretPath = ""
 }
 
 func New() *OpenShiftProvider {
@@ -131,6 +151,10 @@ func (p *OpenShiftProvider) LoadDefaults(serviceAccount string, reviewJSON, revi
 		tokenPath := "/var/run/secrets/kubernetes.io/serviceaccount/token"
 		if data, err := ioutil.ReadFile(tokenPath); err == nil && len(data) > 0 {
 			defaults.ClientSecret = strings.TrimSpace(string(data))
+			// Remember the path so Redeem can re-read the token after the
+			// kubelet rotates it. Cleared later in Options.Validate if the
+			// operator supplied an explicit client secret.
+			p.saTokenClientSecretPath = tokenPath
 			log.Printf("Defaulting client-secret to service account token %s", tokenPath)
 		}
 	}
@@ -526,6 +550,30 @@ func (p *OpenShiftProvider) ReviewUser(name, accessToken, host string) error {
 	return nil
 }
 
+// clientSecret returns the OAuth client secret to present when redeeming an
+// authorization code. When the secret was defaulted from the projected
+// service account token, it is re-read from disk on each call so that client
+// authentication survives kubelet rotation of the bound token. If the file
+// cannot be read (or is empty), the value captured at startup is returned as a
+// fail-closed fallback: at worst the server rejects an expired token, which can
+// never grant unauthorized access.
+func (p *OpenShiftProvider) clientSecret() string {
+	if p.saTokenClientSecretPath == "" {
+		return p.ClientSecret
+	}
+	data, err := os.ReadFile(p.saTokenClientSecretPath)
+	if err != nil {
+		log.Printf("error reading service account token %s, using client-secret loaded at startup: %v", p.saTokenClientSecretPath, err)
+		return p.ClientSecret
+	}
+	secret := strings.TrimSpace(string(data))
+	if secret == "" {
+		log.Printf("service account token %s is empty, using client-secret loaded at startup", p.saTokenClientSecretPath)
+		return p.ClientSecret
+	}
+	return secret
+}
+
 // Copied up only to set a different client CA
 func (p *OpenShiftProvider) Redeem(redeemURL *url.URL, redirectURL, code string) (s *providers.SessionState, err error) {
 	if code == "" {
@@ -542,7 +590,7 @@ func (p *OpenShiftProvider) Redeem(redeemURL *url.URL, redirectURL, code string)
 	params := url.Values{}
 	params.Add("redirect_uri", redirectURL)
 	params.Add("client_id", p.ClientID)
-	params.Add("client_secret", p.ClientSecret)
+	params.Add("client_secret", p.clientSecret())
 	params.Add("code", code)
 	params.Add("grant_type", "authorization_code")
 	if p.ProtectedResource != nil && p.ProtectedResource.String() != "" {

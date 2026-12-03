@@ -174,6 +174,13 @@ func (o *Options) Validate(p providers.Provider) error {
 		if err != nil {
 			return err
 		}
+		// If the operator supplied an explicit client secret (directly or via a
+		// file), that value takes precedence over the defaulted service account
+		// token, so disable runtime re-reading of the token to avoid overriding
+		// it. This is checked before o.ClientSecret is defaulted below.
+		if len(o.ClientSecret) != 0 || len(o.ClientSecretFile) != 0 {
+			provider.DisableServiceAccountTokenReReads()
+		}
 		if len(o.ClientID) == 0 {
 			o.ClientID = defaults.ClientID
 		}
