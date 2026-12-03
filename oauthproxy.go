@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -558,7 +559,64 @@ func isValidRedirect(redirect string) bool {
 
 func (p *OAuthProxy) IsWhitelistedRequest(req *http.Request) (ok bool) {
 	isPreflightRequestAllowed := p.skipAuthPreflight && req.Method == "OPTIONS"
-	return isPreflightRequestAllowed || (!p.IsProtectedPath(req.URL.Path) || p.IsWhitelistedPath(req.URL.Path))
+	if isPreflightRequestAllowed {
+		return true
+	}
+	// CVE-2026-140330: the skip-auth / whitelist decision below is made against
+	// the percent-decoded req.URL.Path, but the reverse-proxy director forwards
+	// the raw, still-encoded request path upstream (it sets
+	// req.URL.Opaque = req.RequestURI; see setProxyDirector and
+	// setProxyUpstreamHostHeader). If the raw path carries encoded path
+	// separators or dot segments, an upstream that normalizes dot segments can
+	// resolve the request to a different, protected path than the one the
+	// whitelist matched (e.g. a request to a whitelisted prefix
+	// "/whitelisted/%2e%2e/protected" matches the whitelist on the decoded path
+	// but resolves to "/protected" upstream). Fail closed on that ambiguity:
+	// require authentication rather than exempting the request.
+	if hasAmbiguousPath(req) {
+		return false
+	}
+	return !p.IsProtectedPath(req.URL.Path) || p.IsWhitelistedPath(req.URL.Path)
+}
+
+// hasAmbiguousPath reports whether the request's path could be re-interpreted
+// by the upstream into a path different from the percent-decoded req.URL.Path
+// that the skip-auth / whitelist matching runs against. Such a mismatch lets an
+// attacker reach a protected endpoint through a whitelisted rule without
+// authentication (CVE-2026-140330), so callers must treat an ambiguous request
+// as NOT whitelisted (fail closed).
+func hasAmbiguousPath(req *http.Request) bool {
+	// The raw (as-forwarded) request path. Prefer the escaped form of the parsed
+	// URL and fall back to the untouched RequestURI, which is what the director
+	// actually forwards upstream.
+	raw := req.URL.EscapedPath()
+	if raw == "" {
+		raw = req.RequestURI
+	}
+	// Strip any query string; only the path is forwarded through req.URL.Opaque.
+	if i := strings.IndexByte(raw, '?'); i >= 0 {
+		raw = raw[:i]
+	}
+
+	// Encoded dot ("%2e"/"%2E"), encoded slash ("%2f"/"%2F") or encoded
+	// backslash ("%5c"/"%5C") in the raw path survive the whitelist decision but
+	// can be decoded/normalized into dot-segments or separators by the upstream.
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+		return true
+	}
+
+	// A decoded path that normalization would collapse (e.g. it contains "."
+	// or ".." dot-segments, or duplicate slashes) also differs from its
+	// effective upstream path. Tolerate only the trailing-slash difference that
+	// path.Clean always removes.
+	decoded := req.URL.Path
+	cleaned := path.Clean(decoded)
+	if cleaned != decoded && !(strings.HasSuffix(decoded, "/") && cleaned+"/" == decoded) {
+		return true
+	}
+
+	return false
 }
 
 // IsProtectedPath returns true if auth-regex matches the path, false otherwise. Defaults to true if no auth-regex is given.
