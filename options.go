@@ -126,6 +126,13 @@ type Options struct {
 	tlsMinVersionValue uint16
 	tlsCipherSuiteIDs  []uint16
 	tlsCurveIDs        []tls.CurveID
+
+	// explicitlySetFlags records which command line flags were explicitly
+	// provided. options.Resolve lets an explicitly passed flag override the
+	// config file even when its value is empty, so this distinguishes an
+	// omitted flag (the config file value applies) from an explicitly empty
+	// one (rejected during validation). Populated in main after parsing.
+	explicitlySetFlags map[string]bool
 }
 
 type SignatureData struct {
@@ -331,6 +338,12 @@ func (o *Options) Validate(p providers.Provider) error {
 	// go-options resolves comma-separated flag values and config-file arrays into these slices,
 	// but it does not trim whitespace or drop empty entries, so normalize before resolving names.
 	o.TLSCipherSuites = normalizeTLSList(o.TLSCipherSuites)
+	if len(o.TLSCipherSuites) == 0 && o.explicitlySetFlags["tls-cipher-suites"] {
+		// options.Resolve lets an explicitly passed empty flag override a
+		// config-file value; reject it instead of silently falling back to
+		// the default cipher suites and dropping the configured restriction.
+		msgs = append(msgs, "--tls-cipher-suites was set but contains no cipher suite names")
+	}
 	if len(o.TLSCipherSuites) > 0 {
 		var unrecognized []string
 		o.tlsCipherSuiteIDs = make([]uint16, 0, len(o.TLSCipherSuites))
@@ -347,6 +360,12 @@ func (o *Options) Validate(p providers.Provider) error {
 	}
 
 	o.TLSGroups = normalizeTLSList(o.TLSGroups)
+	if len(o.TLSGroups) == 0 && o.explicitlySetFlags["tls-groups"] {
+		// Same precedence rule as tls-cipher-suites: an explicitly empty
+		// --tls-groups would silently override a config-file value and fall
+		// back to Go's default curves.
+		msgs = append(msgs, "--tls-groups was set but contains no group names")
+	}
 	if len(o.TLSGroups) > 0 {
 		groups := make([]configv1.TLSGroup, len(o.TLSGroups))
 		for i, name := range o.TLSGroups {

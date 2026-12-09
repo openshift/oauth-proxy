@@ -297,6 +297,37 @@ func TestValidateTLSGroupsAllUnrecognized(t *testing.T) {
 	assert.Equal(t, true, strings.Contains(err.Error(), "no supported tls-groups"))
 }
 
+func TestValidateTLSGroupsExplicitlyEmptyFlag(t *testing.T) {
+	// An explicitly passed empty --tls-groups (e.g. an unset variable expanded
+	// in a deployment template) must be rejected: options.Resolve lets it
+	// override a config-file value and silently fall back to Go's defaults.
+	o := testOptions()
+	o.TLSGroups = []string{""}
+	o.explicitlySetFlags = map[string]bool{"tls-groups": true}
+	err := o.Validate(&testProvider{})
+	assert.NotEqual(t, nil, err)
+	assert.Equal(t, true, strings.Contains(err.Error(), "--tls-groups was set but contains no group names"))
+}
+
+func TestValidateTLSCipherSuitesExplicitlyEmptyFlag(t *testing.T) {
+	// Same precedence rule for the cipher suites flag.
+	o := testOptions()
+	o.TLSCipherSuites = []string{""}
+	o.explicitlySetFlags = map[string]bool{"tls-cipher-suites": true}
+	err := o.Validate(&testProvider{})
+	assert.NotEqual(t, nil, err)
+	assert.Equal(t, true, strings.Contains(err.Error(), "--tls-cipher-suites was set but contains no cipher suite names"))
+}
+
+func TestValidateTLSGroupsEmptyWithoutFlagIsUnset(t *testing.T) {
+	// Without the explicit-flag marker the same empty list is just an unset
+	// option: validation passes and no curve restriction is applied.
+	o := testOptions()
+	o.TLSGroups = []string{""}
+	assert.Equal(t, nil, o.Validate(&testProvider{}))
+	assert.Equal(t, 0, len(o.tlsCurveIDs))
+}
+
 func TestValidateTLSGroupsPostQuantum(t *testing.T) {
 	// The library-go mapping covers the Go 1.26 post-quantum hybrids, so they must resolve rather
 	// than be skipped as unrecognized.

@@ -113,6 +113,15 @@ func main() {
 
 	flagSet.Parse(os.Args[1:])
 
+	// Record which flags were explicitly provided before config resolution:
+	// an explicitly passed empty flag (e.g. --tls-groups=) overrides the
+	// config file value, which must be rejected rather than silently
+	// dropping the restriction.
+	explicitlySetFlags := make(map[string]bool)
+	flagSet.Visit(func(f *flag.Flag) {
+		explicitlySetFlags[f.Name] = true
+	})
+
 	providerOpenShift.SetClientCAFile(clientCA)
 	providerOpenShift.SetReviewCAs(openshiftCAs.Get().([]string))
 
@@ -123,6 +132,7 @@ func main() {
 
 	opts := NewOptions()
 	opts.TLSClientCAFile = clientCA
+	opts.explicitlySetFlags = explicitlySetFlags
 
 	cfg := make(EnvOptions)
 	if *config != "" {
